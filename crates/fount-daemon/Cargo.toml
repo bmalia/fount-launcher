@@ -1,6 +1,7 @@
 [package]
 name = "fount-daemon"
 version = "0.1.0"
+authors = ["Banks Malia <banksmalia1@proton.me>"]
 edition = "2024"
 description = "A lightweight application launcher backend for Linux"
 license = "GPL-3.0-or-later"
