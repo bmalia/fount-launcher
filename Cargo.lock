@@ -467,25 +467,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "fount-core"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33b374a485f856a21b2a5548691856f59615516e9ddf8eeeca8c091fc0408817"
-dependencies = [
- "bincode",
- "config",
- "freedesktop-desktop-entry",
- "nucleo",
- "serde",
- "thiserror",
- "walkdir",
-]
-
-[[package]]
 name = "fount-daemon"
 version = "0.2.0"
 dependencies = [
- "fount-core 0.1.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "fount-core",
  "serde",
  "serde_json",
  "tempfile",

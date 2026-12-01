@@ -1,6 +1,27 @@
+[package]
+name = "fount-daemon"
+version = "0.2.0"
+authors = ["Banks Malia <banksmalia1@proton.me>"]
+edition = "2024"
+description = "A lightweight application launcher backend for Linux"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/bmalia/fount-launcher"
+readme = "README.md"
+
+[dependencies]
+fount-core = { version = "0.1.1", path = "crates/fount-core" }
+tokio = { version = "1.0", features = ["full"] }
+zbus = "5.19.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.17"
+
 [workspace]
 resolver = "2"
-members = [
-    "crates/fount-core",
-    "crates/fount-daemon",
-]
+members = [".", "crates/fount-core"]
+default-members = [".", "crates/fount-core"]
