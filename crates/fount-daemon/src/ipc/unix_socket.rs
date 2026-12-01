@@ -1,21 +1,19 @@
 use crate::engine_actor::EngineHandle;
-use crate::protocol::{ClientMessage, DaemonMessage};
+use crate::protocol::{
+    ExecParams, ExecResultPayload, ReloadResultPayload, RpcError, RpcId, RpcRequest, RpcResponse,
+    SearchParams, SearchResultPayload,
+};
+use serde::Serialize;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
 
-/// Maximum allowed frame size (16 MiB) to protect against malformed length headers.
-const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
-
-/// Wire encoding detected for a frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireFormat {
-    Bincode,
-    Json,
-}
+/// Maximum allowed NDJSON line length (1 MiB) to prevent unbounded memory growth.
+const MAX_LINE_SIZE: usize = 1024 * 1024;
 
 /// Resolves the default Unix Domain Socket path:
 /// `$XDG_RUNTIME_DIR/fount.sock` (fallback `/tmp/fount.sock`).
@@ -28,75 +26,40 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from("/tmp/fount.sock")
 }
 
-/// Reads a single 4-byte big-endian length-delimited frame from an async reader.
+/// Reads a single newline-delimited JSON line up to `MAX_LINE_SIZE` bytes.
 /// Returns `Ok(None)` on clean EOF.
-pub async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+pub async fn read_json_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let bytes_read = reader
+        .take((MAX_LINE_SIZE + 1) as u64)
+        .read_line(&mut line)
+        .await?;
+
+    if bytes_read == 0 {
+        return Ok(None);
     }
 
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_SIZE {
+    if bytes_read > MAX_LINE_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Frame size {len} exceeds maximum allowed ({MAX_FRAME_SIZE} bytes)"),
+            format!("Line exceeds maximum allowed size ({MAX_LINE_SIZE} bytes)"),
         ));
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(Some(payload))
+    Ok(Some(line))
 }
 
-/// Writes a single 4-byte big-endian length-delimited frame to an async writer.
-pub async fn write_frame<W: AsyncWriteExt + Unpin>(
+/// Serializes `payload` as compact single-line JSON terminated by `\n` and flushes.
+pub async fn write_json_line<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    payload: &[u8],
+    payload: &impl Serialize,
 ) -> io::Result<()> {
-    let len = u32::try_from(payload.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Payload exceeds u32::MAX bytes",
-        )
-    })?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
+    let mut serialized = serde_json::to_string(payload).map_err(io::Error::other)?;
+    serialized.push('\n');
+    writer.write_all(serialized.as_bytes()).await?;
     writer.flush().await
-}
-
-/// Decodes a `ClientMessage` from a raw frame, supporting `bincode` (primary) and `serde_json` (fallback).
-fn decode_request(bytes: &[u8]) -> Result<(ClientMessage, WireFormat), String> {
-    // Check if payload looks like JSON (starts with whitespace, '{', or '"')
-    let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
-    if matches!(trimmed, Some(b'{') | Some(b'"'))
-        && let Ok(msg) = serde_json::from_slice::<ClientMessage>(bytes)
-    {
-        return Ok((msg, WireFormat::Json));
-    }
-
-    // Default: high-speed bincode
-    match bincode::deserialize::<ClientMessage>(bytes) {
-        Ok(msg) => Ok((msg, WireFormat::Bincode)),
-        Err(bin_err) => {
-            // Try JSON fallback just in case
-            if let Ok(msg) = serde_json::from_slice::<ClientMessage>(bytes) {
-                Ok((msg, WireFormat::Json))
-            } else {
-                Err(format!("Failed to decode ClientMessage: {bin_err}"))
-            }
-        }
-    }
-}
-
-/// Encodes a `DaemonMessage` using the requested wire format.
-fn encode_response(msg: &DaemonMessage, format: WireFormat) -> io::Result<Vec<u8>> {
-    match format {
-        WireFormat::Bincode => bincode::serialize(msg).map_err(io::Error::other),
-        WireFormat::Json => serde_json::to_vec(msg).map_err(io::Error::other),
-    }
 }
 
 /// Binds a `UnixListener` to `socket_path` (cleaning up any stale socket file first).
@@ -132,82 +95,210 @@ pub async fn run_unix_socket_server(
     engine: EngineHandle,
 ) -> io::Result<()> {
     let listener = bind_unix_listener(&socket_path)?;
-    info!(path = %socket_path.display(), "Unix domain socket server listening");
+    info!(path = %socket_path.display(), "Unix domain socket server listening (JSON-RPC 2.0 NDJSON)");
     serve_unix_listener(listener, engine).await
 }
 
-/// Handles a single persistent client connection, processing length-delimited request streams.
-async fn handle_client_connection(mut stream: UnixStream, engine: EngineHandle) -> io::Result<()> {
-    while let Some(frame) = read_frame(&mut stream).await? {
-        match decode_request(&frame) {
-            Ok((request, format)) => {
-                let response = engine.dispatch(request).await;
-                let encoded = encode_response(&response, format)?;
-                write_frame(&mut stream, &encoded).await?;
+/// Handles a single persistent client connection, processing NDJSON JSON-RPC 2.0 requests.
+async fn handle_client_connection(stream: UnixStream, engine: EngineHandle) -> io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    while let Some(line) = read_json_line(&mut reader).await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let raw_value: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "Malformed JSON on Unix socket");
+                let resp =
+                    RpcResponse::error(RpcId::Null, RpcError::parse_error(e.to_string()));
+                write_json_line(&mut write_half, &resp).await?;
+                continue;
             }
-            Err(err_msg) => {
-                warn!(error = %err_msg, "Malformed request frame on Unix socket");
-                let err_resp = DaemonMessage::Error { message: err_msg };
-                let encoded = encode_response(&err_resp, WireFormat::Bincode)?;
-                write_frame(&mut stream, &encoded).await?;
+        };
+
+        let request: RpcRequest = match serde_json::from_value(raw_value) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "Invalid JSON-RPC request envelope on Unix socket");
+                let resp =
+                    RpcResponse::error(RpcId::Null, RpcError::invalid_request(e.to_string()));
+                write_json_line(&mut write_half, &resp).await?;
+                continue;
+            }
+        };
+
+        match request.into_client_message() {
+            Ok(client_msg) => {
+                let daemon_msg = engine.dispatch(client_msg).await;
+                if let Some(id) = request.id {
+                    let resp = RpcResponse::from_daemon_message(id, daemon_msg);
+                    write_json_line(&mut write_half, &resp).await?;
+                }
+            }
+            Err(rpc_err) => {
+                if let Some(id) = request.id {
+                    let resp = RpcResponse::error(id, rpc_err);
+                    write_json_line(&mut write_half, &resp).await?;
+                } else {
+                    debug!(error = %rpc_err.message, "Ignoring invalid JSON-RPC notification");
+                }
             }
         }
     }
+
     Ok(())
 }
 
-/// High-speed async client for communicating with the daemon over a Unix Domain Socket.
+/// Async JSON-RPC 2.0 NDJSON client for communicating with the daemon over a Unix Domain Socket.
 pub struct UnixSocketClient {
-    stream: UnixStream,
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: i64,
 }
 
 impl UnixSocketClient {
     /// Connects to the daemon at `socket_path`.
     pub async fn connect<P: AsRef<Path>>(socket_path: P) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path).await?;
-        Ok(Self { stream })
+        let (read_half, write_half) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(read_half),
+            writer: write_half,
+            next_id: 1,
+        })
     }
 
-    /// Sends a `ClientMessage` using `bincode` framing and awaits the `DaemonMessage` response.
-    pub async fn send(&mut self, msg: &ClientMessage) -> io::Result<DaemonMessage> {
-        let payload = bincode::serialize(msg).map_err(io::Error::other)?;
-        write_frame(&mut self.stream, &payload).await?;
+    /// Sends a JSON-RPC 2.0 request with an auto-incremented numeric `id` and awaits the response.
+    pub async fn call(
+        &mut self,
+        method: impl Into<String>,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<RpcResponse> {
+        let id = self.next_id;
+        self.next_id += 1;
 
-        let resp_bytes = read_frame(&mut self.stream).await?.ok_or_else(|| {
+        let req = RpcRequest::new(RpcId::Number(id), method, params);
+        write_json_line(&mut self.writer, &req).await?;
+
+        let resp_line = read_json_line(&mut self.reader).await?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Daemon closed connection before sending response",
             )
         })?;
 
-        bincode::deserialize(&resp_bytes).map_err(io::Error::other)
+        serde_json::from_str(resp_line.trim()).map_err(io::Error::other)
     }
 
-    /// Sends a `ClientMessage` serialized as JSON and awaits the JSON `DaemonMessage` response.
-    pub async fn send_json(&mut self, msg: &ClientMessage) -> io::Result<DaemonMessage> {
-        let payload = serde_json::to_vec(msg).map_err(io::Error::other)?;
-        write_frame(&mut self.stream, &payload).await?;
+    /// Sends a JSON-RPC 2.0 notification (no `id`; daemon does not send a reply).
+    pub async fn notify(
+        &mut self,
+        method: impl Into<String>,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        let req = RpcRequest::notification(method, params);
+        write_json_line(&mut self.writer, &req).await
+    }
 
-        let resp_bytes = read_frame(&mut self.stream).await?.ok_or_else(|| {
+    /// Sends a raw NDJSON line and reads back one `RpcResponse` line (handy for testing protocol errors).
+    pub async fn send_raw_line(&mut self, raw: &str) -> io::Result<RpcResponse> {
+        let mut line = raw.to_string();
+        if !line.ends_with('\n') {
+            line.push('\n');
+        }
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await?;
+
+        let resp_line = read_json_line(&mut self.reader).await?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Daemon closed connection before sending response",
             )
         })?;
 
-        serde_json::from_slice(&resp_bytes).map_err(io::Error::other)
+        serde_json::from_str(resp_line.trim()).map_err(io::Error::other)
     }
+
+    /// Sends a `"ping"` request and verifies the daemon responds with `"pong"`.
+    pub async fn ping(&mut self) -> io::Result<()> {
+        let resp = self.call("ping", None).await?;
+        let val = unwrap_rpc_result(resp)?;
+        if val.as_str() == Some("pong") {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("Unexpected ping result: {val}")))
+        }
+    }
+
+    /// Queries the daemon for up to `limit` fuzzy matches.
+    pub async fn search(
+        &mut self,
+        query: impl Into<String>,
+        limit: u32,
+    ) -> io::Result<SearchResultPayload> {
+        let params = serde_json::to_value(SearchParams {
+            query: query.into(),
+            limit,
+        })
+        .map_err(io::Error::other)?;
+        let resp = self.call("search", Some(params)).await?;
+        let val = unwrap_rpc_result(resp)?;
+        serde_json::from_value(val).map_err(io::Error::other)
+    }
+
+    /// Triggers execution (or frecency-only recording) for an entry ID.
+    pub async fn exec(
+        &mut self,
+        id: impl Into<String>,
+        execute: bool,
+    ) -> io::Result<ExecResultPayload> {
+        let params = serde_json::to_value(ExecParams {
+            id: id.into(),
+            execute,
+        })
+        .map_err(io::Error::other)?;
+        let resp = self.call("exec", Some(params)).await?;
+        let val = unwrap_rpc_result(resp)?;
+        serde_json::from_value(val).map_err(io::Error::other)
+    }
+
+    /// Triggers an index reload on the daemon and returns the new entry count.
+    pub async fn reload(&mut self) -> io::Result<ReloadResultPayload> {
+        let resp = self.call("reload", None).await?;
+        let val = unwrap_rpc_result(resp)?;
+        serde_json::from_value(val).map_err(io::Error::other)
+    }
+}
+
+fn unwrap_rpc_result(resp: RpcResponse) -> io::Result<serde_json::Value> {
+    if let Some(err) = resp.error {
+        return Err(io::Error::other(format!(
+            "JSON-RPC error {}: {}",
+            err.code, err.message
+        )));
+    }
+    resp.result
+        .ok_or_else(|| io::Error::other("JSON-RPC response missing both result and error"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{
+        ERR_EXEC_FAILED, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
+        ERR_PARSE_ERROR,
+    };
     use fount_core::{FrecencyStore, IndexCatalog};
     use std::fs;
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn test_unix_socket_bincode_and_json_streaming() {
+    async fn test_unix_socket_jsonrpc_streaming_and_errors() {
         let temp = tempdir().unwrap();
         let apps_dir = temp.path().join("applications");
         let frecency_path = temp.path().join("frecency.bin");
@@ -254,60 +345,82 @@ Icon=system-file-manager
         let mut client = UnixSocketClient::connect(&sock_path).await.unwrap();
 
         // 1. Ping -> Pong
-        let pong = client.send(&ClientMessage::Ping).await.unwrap();
-        assert_eq!(pong, DaemonMessage::Pong);
+        client.ping().await.unwrap();
 
-        // 2. Simulate rapid keystroke streaming over a single persistent socket connection
-        for keystroke in ["f", "fi", "fir", "fire"] {
-            let resp = client
-                .send(&ClientMessage::Search {
-                    query: keystroke.into(),
-                    limit: 5,
-                })
-                .await
-                .unwrap();
+        // 2. Simulate rapid keystroke streaming verifying JSON-RPC ID correlation
+        for (expected_id, keystroke) in [(2, "f"), (3, "fi"), (4, "fir"), (5, "fire")] {
+            let params = serde_json::to_value(SearchParams {
+                query: keystroke.into(),
+                limit: 5,
+            })
+            .unwrap();
+            let resp = client.call("search", Some(params)).await.unwrap();
+            assert_eq!(resp.id, RpcId::Number(expected_id));
+            assert!(resp.error.is_none());
 
-            match resp {
-                DaemonMessage::Results { query, items } => {
-                    assert_eq!(query, keystroke);
-                    assert!(!items.is_empty());
-                }
-                other => panic!("Expected Results, got {other:?}"),
-            }
+            let payload: SearchResultPayload =
+                serde_json::from_value(resp.result.unwrap()).unwrap();
+            assert_eq!(payload.query, keystroke);
+            assert!(!payload.items.is_empty());
         }
 
         // 3. Exec "files.desktop" (record frecency without spawning process)
-        let launch_resp = client
-            .send(&ClientMessage::Exec {
-                id: "files.desktop".into(),
-                execute: false,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            launch_resp,
-            DaemonMessage::Launched {
-                id: "files.desktop".into(),
-                success: true,
-                error: None,
-            }
-        );
+        let exec_res = client.exec("files.desktop", false).await.unwrap();
+        assert_eq!(exec_res.id, "files.desktop");
+        assert!(exec_res.success);
 
-        // 4. Test JSON framing fallback on the same socket
-        let json_resp = client
-            .send_json(&ClientMessage::Search {
-                query: "fi".into(),
-                limit: 5,
-            })
+        // 4. Search "fi" -> "files.desktop" should now rank #1 due to frecency
+        let search_res = client.search("fi", 5).await.unwrap();
+        assert_eq!(search_res.items[0].id, "files.desktop");
+
+        // 5. Notification (omitted id) executes with no reply, followed immediately by ping()
+        client
+            .notify(
+                "exec",
+                Some(serde_json::json!({ "id": "files.desktop", "execute": false })),
+            )
             .await
             .unwrap();
-        match json_resp {
-            DaemonMessage::Results { items, .. } => {
-                // "files.desktop" was launched, so frecency boosts it to #1 for "fi"!
-                assert_eq!(items[0].id, "files.desktop");
-            }
-            other => panic!("Expected Results from JSON request, got {other:?}"),
-        }
+        client.ping().await.unwrap();
+
+        // 6. Reload
+        let reload_res = client.reload().await.unwrap();
+        assert_eq!(reload_res.count, 7); // 2 desktop apps + 5 system actions
+
+        // 7. JSON-RPC 2.0 spec error codes
+        let parse_err = client.send_raw_line("{not valid json").await.unwrap();
+        assert_eq!(parse_err.id, RpcId::Null);
+        assert_eq!(parse_err.error.unwrap().code, ERR_PARSE_ERROR);
+
+        let bad_ver = client
+            .send_raw_line(r#"{"jsonrpc":"1.0","id":10,"method":"ping"}"#)
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.id, RpcId::Number(10));
+        assert_eq!(bad_ver.error.unwrap().code, ERR_INVALID_REQUEST);
+
+        let unknown_method = client
+            .send_raw_line(r#"{"jsonrpc":"2.0","id":11,"method":"unknown"}"#)
+            .await
+            .unwrap();
+        assert_eq!(unknown_method.id, RpcId::Number(11));
+        assert_eq!(unknown_method.error.unwrap().code, ERR_METHOD_NOT_FOUND);
+
+        let invalid_params = client
+            .send_raw_line(r#"{"jsonrpc":"2.0","id":12,"method":"search"}"#)
+            .await
+            .unwrap();
+        assert_eq!(invalid_params.id, RpcId::Number(12));
+        assert_eq!(invalid_params.error.unwrap().code, ERR_INVALID_PARAMS);
+
+        let missing_entry = client
+            .send_raw_line(
+                r#"{"jsonrpc":"2.0","id":13,"method":"exec","params":{"id":"nope.desktop","execute":false}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_entry.id, RpcId::Number(13));
+        assert_eq!(missing_entry.error.unwrap().code, ERR_EXEC_FAILED);
 
         server_task.abort();
         engine.shutdown().await.unwrap();

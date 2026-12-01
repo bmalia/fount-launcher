@@ -3,7 +3,7 @@ Fount is a work-in-progress lightweight launcher backend for Linux systems. It's
 
 ## Features
 - Automatic indexing and merging of application entries
-- Communication with frontends over Unix sockets
+- Communication with frontends over Unix sockets via JSON RPC
 - Custom, JSON-defined launcher entry support
 
 ## Project Structure
@@ -11,3 +11,6 @@ The project is structured into 2 crates:
 - `fount-core`: The main library crate that handles the core functionality of the launcher.
 - `fount-daemon`: The application crate that handles threading and forntend communication. \
 The daemon crate depends on the core crate, so if you're planning on using the launcher alone, you only need to pull the daemon crate.
+
+## Installing
+Fount requires `cargo` to build and compile, but has no other dependencies.

@@ -12,4 +12,8 @@ pub use ipc::{
     UnixSocketClient, bind_unix_listener, default_socket_path, run_unix_socket_server,
     serve_unix_listener,
 };
-pub use protocol::{ClientMessage, DaemonMessage, SearchResultWire};
+pub use protocol::{
+    ClientMessage, DaemonMessage, ExecParams, ExecResultPayload, JSONRPC_VERSION,
+    ReloadResultPayload, RpcError, RpcId, RpcRequest, RpcResponse, SearchParams,
+    SearchResultPayload, SearchResultWire,
+};
